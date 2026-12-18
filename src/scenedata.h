@@ -7,7 +7,7 @@
 #include <Eigen/Dense>
 #include <Eigen/StdVector>
 
-#include "mesh.h"
+#include "primitive.h"
 
 struct SceneNode
 {
@@ -27,7 +27,9 @@ struct SceneData
 {
     std::uint32_t root_idx = 0;
     std::vector<SceneNode> nodes;
-    std::vector<Mesh> meshes;
+    // mesh_primitive_idx[mesh_idx][local_idx] indexes the flat primitive array.
+    std::vector<std::vector<std::uint32_t>> mesh_primitive_idx;
+    std::vector<Primitive> primitives;
 
     // 开始加材质和纹理
 

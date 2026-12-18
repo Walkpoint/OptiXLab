@@ -1,11 +1,10 @@
-#ifndef MESH_H
-#define MESH_H
+#ifndef PRIMITIVE_H
+#define PRIMITIVE_H
 
 #include <vector>
 #include <Eigen/Dense>
 #include <Eigen/StdVector>
 #include <cstdint>
-#include <string>
 
 struct Primitive
 {
@@ -14,13 +13,6 @@ struct Primitive
     std::vector<Eigen::Vector2f> texcoords;
 
     std::int32_t material_idx = -1;
-};
-
-struct Mesh
-{
-    std::string name;
-
-    std::vector<Primitive> primitives;
 };
 
 #endif

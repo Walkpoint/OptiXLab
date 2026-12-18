@@ -86,7 +86,7 @@ add_executable(OptiXLab
     src/record.h
     src/launchparameters.cuh
 
-    src/mesh.h
+    src/primitive.h
     src/scenedata.h
 
     src/devicetexture.cuh

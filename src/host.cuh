@@ -26,9 +26,4 @@ std::vector<std::byte> createHostBuffer(const std::vector<T> &v)
     return buffer;
 }
 
-struct HostMesh
-{
-    std::vector<HostPrim> prims;
-};
-
 #endif

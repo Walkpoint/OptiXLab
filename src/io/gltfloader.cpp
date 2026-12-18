@@ -93,9 +93,7 @@ namespace io
 
             if (asset_node.meshIndex)
             {
-                node.mesh_idx.push_back(
-                    static_cast<std::uint32_t>(
-                        *asset_node.meshIndex));
+                node.mesh_idx.push_back(static_cast<std::uint32_t>(*asset_node.meshIndex));
             }
 
             const Eigen::Affine3f node_to_world =
@@ -288,15 +286,20 @@ namespace io
             return root_idx;
         }
 
-        void setMeshesToSceneData(
+        void setPrimitivesToSceneData(
             const fastgltf::Asset &asset,
-            std::vector<Mesh> &meshes)
+            std::vector<Primitive> &primitives,
+            std::vector<std::vector<std::uint32_t>> &mesh_primitive_idx)
         {
-            meshes.reserve(asset.meshes.size());
+            mesh_primitive_idx.reserve(asset.meshes.size());
             for (const fastgltf::Mesh &fgltf_mesh : asset.meshes)
             {
-                Mesh mesh;
-                mesh.name = fgltf_mesh.name;
+                if (fgltf_mesh.primitives.empty())
+                    throw std::runtime_error("Mesh has no primitives");
+                if (fgltf_mesh.primitives.size() > std::numeric_limits<std::uint32_t>::max() - primitives.size())
+                    throw std::overflow_error("Too many primitives");
+                auto &indices = mesh_primitive_idx.emplace_back();
+                indices.reserve(fgltf_mesh.primitives.size());
                 for (const fastgltf::Primitive &fgltf_prim : fgltf_mesh.primitives)
                 {
                     if (fgltf_prim.type != fastgltf::PrimitiveType::Triangles)
@@ -367,9 +370,9 @@ namespace io
                         if (index >= prim.positions.size())
                             throw std::runtime_error("Triangle index out of bounds");
 
-                    mesh.primitives.push_back(std::move(prim));
+                    indices.push_back(static_cast<std::uint32_t>(primitives.size()));
+                    primitives.push_back(std::move(prim));
                 }
-                meshes.push_back(std::move(mesh));
             }
         }
     }
@@ -382,7 +385,7 @@ namespace io
             throw std::runtime_error("Invalid glTF: " + std::string(fastgltf::getErrorMessage(error)));
 
         SceneData scene_data;
-        setMeshesToSceneData(asset, scene_data.meshes);
+        setPrimitivesToSceneData(asset, scene_data.primitives, scene_data.mesh_primitive_idx);
         scene_data.root_idx = setNodesToSceneData(asset, scene_data.nodes);
         setMaterialsToSceneData(asset,
             scene_data.materials_base_color_factors,
