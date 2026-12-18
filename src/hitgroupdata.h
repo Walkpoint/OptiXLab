@@ -4,10 +4,9 @@
 #include "geometrydata.h"
 #include "materialdata.h"
 
-struct HitGroupData
-{
-    GeometryData geometry_data;
-    MaterialData material_data;
+struct HitGroupData {
+  GeometryData geometry_data;
+  MaterialData material_data;
 };
 
 #endif

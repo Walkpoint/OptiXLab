@@ -5,9 +5,8 @@
 
 #include "scenedata.h"
 
-namespace io
-{
-    SceneData readGLTF(const std::string &file_path);
+namespace io {
+SceneData readGLTF(const std::string& file_path);
 }
 
 #endif
