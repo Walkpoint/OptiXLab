@@ -7,7 +7,13 @@
 
 #include <iostream>
 #include <cstdint>
-#include <optional>
+#include <limits>
+#include <memory>
+#include <span>
+#include <variant>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 #include <stdexcept>
 #include <utility>
 
@@ -31,7 +37,9 @@ namespace io
                     : file_path.parent_path();
             auto asset_expected = parser.loadGltf(data.get(),
                                                   asset_directory,
-                                                  fastgltf::Options::LoadExternalBuffers | fastgltf::Options::GenerateMeshIndices);
+                                                  fastgltf::Options::LoadExternalBuffers |
+                                                  fastgltf::Options::LoadExternalImages |
+                                                  fastgltf::Options::GenerateMeshIndices);
 
             if (asset_expected.error() != fastgltf::Error::None)
             {
@@ -66,14 +74,14 @@ namespace io
         std::uint32_t processFastgltfNode(
             const fastgltf::Asset &asset,
             std::size_t asset_node_idx,
-            SceneData &scene_data,
+            std::vector<SceneNode> &nodes,
             Eigen::Affine3f parent_to_world)
         {
             const std::uint32_t node_idx =
-                static_cast<std::uint32_t>(scene_data.nodes.size());
-            scene_data.nodes.emplace_back();
+                static_cast<std::uint32_t>(nodes.size());
+            nodes.emplace_back();
 
-            SceneNode &node = scene_data.nodes[node_idx];
+            SceneNode &node = nodes[node_idx];
             const fastgltf::Node &asset_node =
                 asset.nodes[asset_node_idx];
 
@@ -99,21 +107,143 @@ namespace io
                     processFastgltfNode(
                         asset,
                         child_idx,
-                        scene_data,
+                        nodes,
                         node_to_world);
-                scene_data.nodes[node_idx].child_idx.push_back(
+                nodes[node_idx].child_idx.push_back(
                     child_scene_idx);
             }
 
             return node_idx;
         }
 
-        void setNodesToSceneData(
+        void setMaterialsToSceneData(
             const fastgltf::Asset &asset,
-            SceneData &scene_data)
+            std::vector<Eigen::Vector4f> &materials_base_color_factors,
+            std::vector<std::int32_t> &materials_base_color_texture_idx)
         {
-            scene_data.root_idx = 0;
-            scene_data.nodes.emplace_back();
+            const auto count = asset.materials.size();
+
+            materials_base_color_factors.reserve(count);
+            materials_base_color_texture_idx.reserve(count);
+
+            for (const auto &material : asset.materials)
+            {
+                const auto &pbr = material.pbrData;
+                const auto &c = pbr.baseColorFactor;
+                materials_base_color_factors.emplace_back(
+                    c[0], c[1], c[2], c[3]);
+
+                const std::int32_t texture_idx =
+                    pbr.baseColorTexture
+                        ? static_cast<std::int32_t>(pbr.baseColorTexture->textureIndex)
+                        : -1;
+
+                materials_base_color_texture_idx.push_back(texture_idx);
+            }
+        }
+
+        void setTexturesToSceneData(
+            const fastgltf::Asset &asset,
+            std::vector<std::uint32_t> &texture_image_idx,
+            std::vector<std::int32_t> &texture_sample_idx)
+        {
+            const auto count = asset.textures.size();
+
+            texture_image_idx.reserve(count);
+            texture_sample_idx.reserve(count);
+
+            for (const auto &texture : asset.textures)
+            {
+                if (!texture.imageIndex)
+                {
+                    throw std::runtime_error(
+                        "Texture has no supported image");
+                }
+
+                texture_image_idx.push_back(
+                    static_cast<std::uint32_t>(*texture.imageIndex));
+                texture_sample_idx.push_back(
+                    texture.samplerIndex
+                        ? static_cast<std::int32_t>(*texture.samplerIndex)
+                        : -1);
+            }
+        }
+
+        void setSamplersToSceneData(
+            const fastgltf::Asset &asset,
+            std::vector<std::uint32_t> &sample_wrap_s,
+            std::vector<std::uint32_t> &sample_wrap_t,
+            std::vector<std::uint32_t> &sample_min_filter,
+            std::vector<std::uint32_t> &sample_mag_filter)
+        {
+            for (const auto &sampler : asset.samplers)
+            {
+                sample_wrap_s.push_back(
+                    static_cast<std::uint32_t>(sampler.wrapS));
+                sample_wrap_t.push_back(
+                    static_cast<std::uint32_t>(sampler.wrapT));
+                sample_min_filter.push_back(
+                    sampler.minFilter
+                        ? static_cast<std::uint32_t>(*sampler.minFilter)
+                        : 0u);
+                sample_mag_filter.push_back(
+                    sampler.magFilter
+                        ? static_cast<std::uint32_t>(*sampler.magFilter)
+                        : 0u);
+            }
+        }
+
+        void setImagesToSceneData(
+            const fastgltf::Asset &asset,
+            std::vector<std::vector<std::uint8_t>> &pixels,
+            std::vector<std::uint32_t> &image_widths,
+            std::vector<std::uint32_t> &image_heights)
+        {
+            const auto count = asset.images.size();
+            pixels.reserve(count);
+            image_widths.reserve(count);
+            image_heights.reserve(count);
+
+            for (const auto &image : asset.images)
+            {
+                const auto label = "glTF image " + std::to_string(pixels.size());
+                std::span<const std::byte> bytes;
+                if (const auto *view = std::get_if<fastgltf::sources::BufferView>(&image.data))
+                    bytes = fastgltf::DefaultBufferDataAdapter{}(asset, view->bufferViewIndex);
+                else if (const auto *array = std::get_if<fastgltf::sources::Array>(&image.data))
+                    bytes = {array->bytes.data(), array->bytes.size_bytes()};
+                else if (const auto *vec = std::get_if<fastgltf::sources::Vector>(&image.data))
+                    bytes = vec->bytes;
+                else if (const auto *view = std::get_if<fastgltf::sources::ByteView>(&image.data))
+                    bytes = view->bytes;
+                else
+                    throw std::runtime_error(label + ": unsupported image source");
+
+                if (bytes.empty() || bytes.size() > std::numeric_limits<int>::max())
+                    throw std::runtime_error(label + ": invalid encoded size");
+
+                int width = 0, height = 0;
+                std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(
+                    stbi_load_from_memory(
+                        reinterpret_cast<const stbi_uc *>(bytes.data()),
+                        static_cast<int>(bytes.size()), &width, &height, nullptr, STBI_rgb_alpha),
+                    stbi_image_free);
+                if (!rgba)
+                    throw std::runtime_error(label + ": " + stbi_failure_reason());
+
+                const auto size = static_cast<std::size_t>(width) * height * STBI_rgb_alpha;
+                pixels.emplace_back(rgba.get(), rgba.get() + size);
+                image_widths.push_back(width);
+                image_heights.push_back(height);
+            }
+        }
+
+        std::uint32_t setNodesToSceneData(
+            const fastgltf::Asset &asset,
+            std::vector<SceneNode> &nodes)
+        {
+            const auto root_idx = static_cast<std::uint32_t>(nodes.size());
+            nodes.emplace_back();
 
             std::vector<std::size_t> root_indices;
             if (!asset.scenes.empty())
@@ -144,36 +274,41 @@ namespace io
                 }
             }
 
-            for (const std::size_t root_idx : root_indices)
+            for (const std::size_t asset_root_idx : root_indices)
             {
                 const std::uint32_t child_idx =
                     processFastgltfNode(
                         asset,
-                        root_idx,
-                        scene_data,
+                        asset_root_idx,
+                        nodes,
                         Eigen::Affine3f::Identity());
-                scene_data.nodes[scene_data.root_idx]
+                nodes[root_idx]
                     .child_idx.push_back(child_idx);
             }
+            return root_idx;
         }
 
-        std::optional<SceneData> setMeshToSceneData(const fastgltf::Asset &asset)
+        void setMeshesToSceneData(
+            const fastgltf::Asset &asset,
+            std::vector<Mesh> &meshes)
         {
-            SceneData scene_data;
+            meshes.reserve(asset.meshes.size());
             for (const fastgltf::Mesh &fgltf_mesh : asset.meshes)
             {
                 Mesh mesh;
                 mesh.name = fgltf_mesh.name;
                 for (const fastgltf::Primitive &fgltf_prim : fgltf_mesh.primitives)
                 {
+                    if (fgltf_prim.type != fastgltf::PrimitiveType::Triangles)
+                        throw std::runtime_error("Only triangle primitives are supported");
+
                     Primitive prim;
+                    if (fgltf_prim.materialIndex)
+                        prim.material_idx = static_cast<std::int32_t>(*fgltf_prim.materialIndex);
 
                     auto position_attr = fgltf_prim.findAttribute("POSITION");
                     if (position_attr == fgltf_prim.attributes.end())
-                    {
-                        std::cerr << "ERROR: primitive has no POSITION attribute, skipped.\n";
-                        continue;
-                    }
+                        throw std::runtime_error("Missing POSITION attribute");
 
                     const fastgltf::Accessor &position_accessor =
                         asset.accessors[position_attr->accessorIndex];
@@ -204,27 +339,66 @@ namespace io
                             prim.indices.data());
                     }
 
-                    mesh.primitives.push_back(prim);
+                    auto texcoord_attr =
+                        fgltf_prim.findAttribute("TEXCOORD_0");
+                    if (texcoord_attr != fgltf_prim.attributes.end())
+                    {
+                        const auto &accessor =
+                            asset.accessors[texcoord_attr->accessorIndex];
+
+                        if (accessor.count != prim.positions.size())
+                            throw std::runtime_error("TEXCOORD_0 count differs from POSITION");
+                        prim.texcoords.reserve(accessor.count);
+
+                        fastgltf::iterateAccessor<fastgltf::math::fvec2>(
+                            asset,
+                            accessor,
+                            [&](const fastgltf::math::fvec2 &uv)
+                            {
+                                prim.texcoords.emplace_back(
+                                    uv[0],
+                                    uv[1]);
+                            });
+                    }
+
+                    if (prim.indices.empty() || prim.indices.size() % 3 != 0)
+                        throw std::runtime_error("Invalid triangle index count");
+                    for (const auto index : prim.indices)
+                        if (index >= prim.positions.size())
+                            throw std::runtime_error("Triangle index out of bounds");
+
+                    mesh.primitives.push_back(std::move(prim));
                 }
-                scene_data.meshes.push_back(mesh);
+                meshes.push_back(std::move(mesh));
             }
-
-            setNodesToSceneData(asset, scene_data);
-
-            return scene_data;
         }
     }
 
     SceneData readGLTF(const std::string &file_path)
     {
-        fastgltf::Asset asset = FastgltfLoaded(file_path);
+        const auto asset = FastgltfLoaded(file_path);
+        const auto error = fastgltf::validate(asset);
+        if (error != fastgltf::Error::None)
+            throw std::runtime_error("Invalid glTF: " + std::string(fastgltf::getErrorMessage(error)));
 
-        auto scene_data = setMeshToSceneData(asset);
-        if (!scene_data.has_value())
-        {
-            throw std::runtime_error(
-                "readGLTF: fail to read file");
-        }
-        return scene_data.value();
+        SceneData scene_data;
+        setMeshesToSceneData(asset, scene_data.meshes);
+        scene_data.root_idx = setNodesToSceneData(asset, scene_data.nodes);
+        setMaterialsToSceneData(asset,
+            scene_data.materials_base_color_factors,
+            scene_data.materials_base_color_texture_idx);
+        setTexturesToSceneData(asset,
+            scene_data.texture_image_idx,
+            scene_data.texture_sample_idx);
+        setSamplersToSceneData(asset,
+            scene_data.sample_wrap_s,
+            scene_data.sample_wrap_t,
+            scene_data.sample_min_filter,
+            scene_data.sample_mag_filter);
+        setImagesToSceneData(asset,
+            scene_data.pixels,
+            scene_data.image_widths,
+            scene_data.image_heights);
+        return scene_data;
     }
 }
