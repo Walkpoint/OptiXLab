@@ -2,12 +2,17 @@
 #define HOST_H
 
 #include <vector>
+#include <cstdint>
+#include <cstring>
 #include <cstddef>
 
 struct HostPrim
 {
     std::vector<std::byte> h_vertices;
     std::vector<std::byte> h_indices;
+    std::vector<std::byte> h_texcoords;
+
+    std::int32_t material_idx = -1;
 };
 
 template <typename T>

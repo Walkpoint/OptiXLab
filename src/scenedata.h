@@ -28,6 +28,24 @@ struct SceneData
     std::uint32_t root_idx = 0;
     std::vector<SceneNode> nodes;
     std::vector<Mesh> meshes;
+
+    // 开始加材质和纹理
+
+    std::vector<std::vector<std::uint8_t>> pixels;
+
+    std::vector<std::uint32_t> image_widths;
+    std::vector<std::uint32_t> image_heights;
+
+    std::vector<std::uint32_t> sample_wrap_s;
+    std::vector<std::uint32_t> sample_wrap_t;
+    std::vector<std::uint32_t> sample_min_filter;
+    std::vector<std::uint32_t> sample_mag_filter;
+
+    std::vector<std::uint32_t> texture_image_idx;
+    std::vector<std::int32_t> texture_sample_idx;
+
+    std::vector<Eigen::Vector4f> materials_base_color_factors;
+    std::vector<std::int32_t> materials_base_color_texture_idx;
 };
 
 #endif

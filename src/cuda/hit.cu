@@ -20,6 +20,11 @@ extern "C" __global__ void __closesthit__radiance()
     const unsigned int primitive_idx =
         optixGetPrimitiveIndex();
 
+    const MaterialData &mat =
+        hit_group_data->material_data;
+
+    float4 color = mat.base_color_factor;
+
     const uint3 tri = geometry.indices[primitive_idx];
 
     const float3 p0 = geometry.positions[tri.x];
@@ -46,12 +51,45 @@ extern "C" __global__ void __closesthit__radiance()
     const float t =
         optixGetRayTmax();
 
-    const float3 posision =
+    const float3 position =
         add3(origin, scale3(direction, t));
+
+    if (mat.base_color_texture &&
+        geometry.texcoords)
+    {
+        const float2 bary = optixGetTriangleBarycentrics();
+
+        const float w0 = 1.0f - bary.x - bary.y;
+        const float w1 = bary.x;
+        const float w2 = bary.y;
+
+        const float2 uv1 = geometry.texcoords[tri.x];
+        const float2 uv2 = geometry.texcoords[tri.y];
+        const float2 uv3 = geometry.texcoords[tri.z];
+
+        const float u =
+            w0 * uv1.x +
+            w1 * uv2.x +
+            w2 * uv3.x;
+
+        const float v =
+            w0 * uv1.y +
+            w1 * uv2.y +
+            w2 * uv3.y;
+
+        const float4 texel =
+            tex2D<float4>(
+                mat.base_color_texture,
+                u, v);
+
+        color.x *= texel.x;
+        color.y *= texel.y;
+        color.z *= texel.z;
+    }
 
     prd->hit = 1;
     prd->t = t;
-    prd->position = posision;
+    prd->position = position;
     prd->normal = world_normal;
 
     prd->primitive_id = static_cast<int>(primitive_idx);
@@ -59,7 +97,7 @@ extern "C" __global__ void __closesthit__radiance()
     prd->instance_id = static_cast<int>(optixGetInstanceId());
 
     prd->color = make_float3(
-        world_normal.x * 0.5f + 0.5f,
-        world_normal.y * 0.5f + 0.5f,
-        world_normal.z * 0.5f + 0.5f);
+        color.x,
+        color.y,
+        color.z);
 }

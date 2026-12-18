@@ -5,8 +5,9 @@
 
 struct GeometryData
 {
-    float3 *positions;
-    uint3 *indices;
+    const float3 *positions = nullptr;
+    const uint3 *indices = nullptr;
+    const float2 *texcoords = nullptr;
 };
 
 #endif

@@ -2,6 +2,8 @@
 #define OPTIX_APPLICATION
 
 #include <algorithm>
+#include <cmath>
+#include <utility>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
@@ -31,6 +33,7 @@
 #include "host.cuh"
 #include "launchparameters.cuh"
 #include "record.h"
+#include "devicetexture.cuh"
 
 std::vector<char> readData(std::string const &file_name)
 {
@@ -92,6 +95,10 @@ void savePPM(const std::string &path,
     {
         value = std::clamp(
             value, 0.0f, 1.0f);
+
+        value = value <= 0.0031308f
+            ? 12.92f * value
+            : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
 
         return static_cast<std::uint8_t>(
             value * 255.0f + 0.5f);
@@ -163,10 +170,32 @@ void run()
             HostPrim host_prim;
             host_prim.h_vertices = createHostBuffer(prim.positions);
             host_prim.h_indices = createHostBuffer(prim.indices);
-            host_mesh.prims.push_back(host_prim);
+            host_prim.h_texcoords = createHostBuffer(prim.texcoords);
+
+            host_prim.material_idx = prim.material_idx;
+            host_mesh.prims.push_back(std::move(host_prim));
         }
-        host_meshes.push_back(host_mesh);
+        host_meshes.push_back(std::move(host_mesh));
     }
+
+    std::vector<std::vector<std::byte>> h_pixels;
+    h_pixels.reserve(scene_data.pixels.size());
+    for (const auto &pixels : scene_data.pixels)
+    {
+        h_pixels.push_back(
+            createHostBuffer(pixels));
+    }
+    if (scene_data.materials_base_color_factors.size() !=
+        scene_data.materials_base_color_texture_idx.size())
+    {
+        throw std::runtime_error("Inconsistent material array sizes");
+    }
+
+    std::vector<std::byte> h_base_color_factors =
+        createHostBuffer(scene_data.materials_base_color_factors);
+    std::vector<std::byte> h_base_color_texture_idx =
+        createHostBuffer(
+            scene_data.materials_base_color_texture_idx);
 
     std::vector<DeviceMesh> device_meshes;
     for (HostMesh &host_mesh : host_meshes)
@@ -182,12 +211,123 @@ void run()
                 hostBufferToDeviceBuffer(
                     host_prim.h_indices,
                     upload_stream,
-                    upload_pool)});
+                    upload_pool),
+                hostBufferToDeviceBuffer(
+                    host_prim.h_texcoords,
+                    upload_stream,
+                    upload_pool),
+                host_prim.material_idx});
         }
         device_meshes.push_back(std::move(device_mesh));
     }
 
+    std::vector<CUDAArray> device_images;
+    device_images.reserve(h_pixels.size());
+
+    const cudaChannelFormatDesc channel_desc =
+        cudaCreateChannelDesc<uchar4>();
+
+    for (std::size_t i = 0; i < h_pixels.size(); i++)
+    {
+
+        const auto width = scene_data.image_widths.at(i);
+        const auto height = scene_data.image_heights.at(i);
+
+        const std::size_t pitch =
+            static_cast<std::size_t>(width) * sizeof(uchar4);
+
+        if (!width || !height || h_pixels[i].size() / pitch != height ||
+            h_pixels[i].size() % pitch != 0)
+        {
+            throw std::runtime_error(
+                "Invalid RGBA8 image buffer size");
+        }
+
+        cudaArray_t array = nullptr;
+
+        CUDA_CHECK(cudaMallocArray(
+            &array,
+            &channel_desc,
+            width,
+            height));
+
+        CUDAArray owner(array);
+
+        CUDA_CHECK(cudaMemcpy2DToArrayAsync(
+            owner.get(),
+            0, 0,
+            h_pixels[i].data(),
+            pitch,
+            pitch,
+            height,
+            cudaMemcpyHostToDevice,
+            upload_stream.get()));
+
+        device_images.push_back(std::move(owner));
+    }
+
+    std::vector<CUDATextureObject> device_textures;
+    device_textures.reserve(
+        scene_data.texture_image_idx.size());
+
+    // 临时扁平数组
+    std::vector<std::uint8_t> srgb(
+        scene_data.texture_image_idx.size(),
+        0);
+
+    for (const auto idx :
+         scene_data.materials_base_color_texture_idx)
+    {
+        if (idx >= 0)
+        {
+            srgb.at(idx) = 1;
+        }
+    }
+
+    for (std::size_t i = 0;
+         i < scene_data.texture_image_idx.size(); i++)
+    {
+        cudaResourceDesc resource{};
+
+        resource.resType =
+            cudaResourceTypeArray;
+        resource.res.array.array =
+            device_images.at(scene_data.texture_image_idx[i]).get();
+
+        cudaTextureDesc desc{};
+
+        desc.normalizedCoords = 1;
+
+        desc.readMode =
+            cudaReadModeNormalizedFloat;
+
+        desc.addressMode[0] =
+            cudaAddressModeWrap;
+
+        desc.addressMode[1] =
+            cudaAddressModeWrap;
+
+        desc.filterMode = cudaFilterModeLinear;
+
+        desc.sRGB = srgb[i];
+
+        // 下面填采样 先留空
+
+        cudaTextureObject_t object = 0;
+
+        CUDA_CHECK(cudaCreateTextureObject(
+            &object,
+            &resource,
+            &desc,
+            nullptr));
+
+        device_textures.push_back(
+            CUDATextureObject(object));
+    }
+
     CUDA_CHECK(cudaStreamSynchronize(upload_stream.get()));
+    h_pixels.clear();
+    host_meshes.clear();
 
     for (DeviceMesh &device_mesh : device_meshes)
     {
@@ -532,11 +672,45 @@ void run()
             for (auto &prim : device_meshes[mesh_idx].prims)
             {
                 HitRecord rec{};
+
+                auto &geo = rec.data.geometry_data;
                 OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[2], &rec));
-                rec.data.geometry_data.positions =
-                    reinterpret_cast<float3 *>(prim.d_vertices_.data());
-                rec.data.geometry_data.indices =
-                    reinterpret_cast<uint3 *>(prim.d_indices_.data());
+                geo.positions =
+                    reinterpret_cast<const float3 *>(prim.d_vertices_.data());
+                geo.indices =
+                    reinterpret_cast<const uint3 *>(prim.d_indices_.data());
+                geo.texcoords =
+                    prim.d_texcoords_.size() != 0
+                        ? reinterpret_cast<float2 *>(prim.d_texcoords_.data())
+                        : nullptr;
+
+                auto &mat = rec.data.material_data;
+                const int m = prim.material_idx;
+
+                if (m >= 0)
+                {
+                    if (static_cast<std::size_t>(m) >= scene_data.materials_base_color_factors.size())
+                        throw std::out_of_range("Invalid primitive material index");
+                    static_assert(
+                        sizeof(Eigen::Vector4f) == sizeof(float4));
+                    std::memcpy(
+                        &mat.base_color_factor,
+                        h_base_color_factors.data() + m * sizeof(float4),
+                        sizeof(float4));
+
+                    std::int32_t t;
+                    std::memcpy(
+                        &t,
+                        h_base_color_texture_idx.data() + m * sizeof(t),
+                        sizeof(t));
+
+                    if (t >= 0)
+                    {
+                        mat.base_color_texture =
+                            device_textures.at(t).get();
+                    }
+                }
+
                 hits.push_back(rec);
             }
         }
@@ -639,4 +813,3 @@ void run()
 }
 
 #endif
-

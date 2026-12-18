@@ -30,7 +30,7 @@ OPTIXLAB_VECTOR_INLINE float2 scale2(float2 v, float scale)
 {
     return make_float2(v.x * scale, v.y * scale);
 }
-
+ 
 OPTIXLAB_VECTOR_INLINE float dot2(float2 a, float2 b)
 {
     return a.x * b.x + a.y * b.y;

@@ -15,6 +15,9 @@ struct DevicePrim
 {
     cuda::device_buffer<std::byte> d_vertices_;
     cuda::device_buffer<std::byte> d_indices_;
+    cuda::device_buffer<std::byte> d_texcoords_;
+
+    std::int32_t material_idx = -1;
 };
 
 cuda::device_buffer<std::byte> hostBufferToDeviceBuffer(

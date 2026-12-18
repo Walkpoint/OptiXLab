@@ -88,6 +88,8 @@ add_executable(OptiXLab
 
     src/mesh.h
     src/scenedata.h
+
+    src/devicetexture.cuh
 )
 
 target_include_directories(OptiXLab PRIVATE
@@ -119,11 +121,11 @@ set(OPTIX_SHADER_DIR
 
 add_custom_target(CopyOptiXShaders
     COMMAND ${CMAKE_COMMAND} -E make_directory
-        "${OPTIX_SHADER_DIR}"
+    "${OPTIX_SHADER_DIR}"
 
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_OBJECTS:OptiXShaders>
-        "${OPTIX_SHADER_DIR}"
+    $<TARGET_OBJECTS:OptiXShaders>
+    "${OPTIX_SHADER_DIR}"
 
     COMMAND_EXPAND_LISTS
     VERBATIM
