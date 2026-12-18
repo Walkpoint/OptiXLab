@@ -3,6 +3,7 @@
 
 #include <cuda/buffer>
 #include <cstddef>
+#include <cstdint>
 
 #include <vector>
 #include <stdexcept>
@@ -10,6 +11,8 @@
 
 #include <cuda_runtime.h>
 #include <optix.h>
+
+#include "devicetexture.cuh"
 
 struct DevicePrim
 {
@@ -20,6 +23,16 @@ struct DevicePrim
     std::int32_t material_idx = -1;
 };
 
+struct DeviceResource
+{
+    std::vector<DevicePrim> d_prims;
+    // CPU-side mapping into d_prims.
+    std::vector<std::vector<std::uint32_t>> d_mesh_primitive_idx;
+    std::vector<CUDAArray> d_images;
+    std::vector<CUDATextureObject> d_textures;
+    cuda::device_buffer<float4> d_frame_buffer;
+};
+
 cuda::device_buffer<std::byte> hostBufferToDeviceBuffer(
     const std::vector<std::byte> &h_buffer,
     cuda::stream_ref stream,
@@ -28,11 +41,5 @@ cuda::device_buffer<std::byte> hostBufferToDeviceBuffer(
     return cuda::make_buffer<std::byte>(
         stream, pool, h_buffer.begin(), h_buffer.end());
 }
-
-struct GAS
-{
-    OptixTraversableHandle handle;
-    cuda::device_buffer<std::byte> d_output;
-};
 
 #endif

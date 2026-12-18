@@ -1,14 +1,14 @@
 #ifndef OPTIX_APPLICATION
 #define OPTIX_APPLICATION
 
-#include <algorithm>
 #include <cmath>
 #include <utility>
 #include <iostream>
 #include <filesystem>
-#include <fstream>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <type_traits>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -26,6 +26,7 @@
 #include <Eigen/Dense>
 
 #include "scenedata.h"
+#include "io/file.h"
 #include "io/gltfloader.h"
 #include "cudacheck.cuh"
 #include "vectormath.cuh"
@@ -35,104 +36,6 @@
 #include "launchparameters.cuh"
 #include "record.h"
 #include "devicetexture.cuh"
-
-std::vector<char> readData(std::string const &file_name)
-{
-    std::ifstream file_stream(file_name, std::ios::binary);
-
-    if (file_stream.fail())
-    {
-        throw std::runtime_error(
-            "ERROR: readData() Failed to open file " + file_name + '\n');
-    }
-
-    file_stream.seekg(0, file_stream.end);
-    std::streamsize size = file_stream.tellg();
-    file_stream.seekg(0, file_stream.beg);
-
-    if (size <= 0)
-    {
-        throw std::runtime_error(
-            "ERROR: readData() File size of " +
-            file_name +
-            " is <= 0.\n");
-    }
-
-    std::vector<char> data(size);
-
-    file_stream.read(data.data(), size);
-
-    if (file_stream.fail())
-    {
-        throw std::runtime_error(
-            "ERROR: readData() Failed to read file" +
-            file_name +
-            '\n');
-    }
-
-    return data;
-}
-
-void savePPM(const std::string &path,
-             const std::vector<float4> &pixels,
-             unsigned int width,
-             unsigned int height)
-{
-    std::ofstream file(
-        path,
-        std::ios::binary);
-
-    if (!file)
-    {
-        throw std::runtime_error(
-            "Failed to create image: " + path);
-    }
-
-    file << "P6\n"
-         << width << " " << height << "\n"
-         << "255\n";
-
-    auto toByte = [](float value)
-    {
-        value = std::clamp(
-            value, 0.0f, 1.0f);
-
-        value = value <= 0.0031308f
-                    ? 12.92f * value
-                    : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
-
-        return static_cast<std::uint8_t>(
-            value * 255.0f + 0.5f);
-    };
-
-    for (unsigned int row = 0; row < height; ++row)
-    {
-        const unsigned int y =
-            height - 1 - row;
-
-        for (unsigned int x = 0; x < width; x++)
-        {
-            const float4 &pixel =
-                pixels[y * width + x];
-
-            const std::uint8_t rgb[3] =
-                {
-                    toByte(pixel.x),
-                    toByte(pixel.y),
-                    toByte(pixel.z)};
-            file.write(
-                reinterpret_cast<const char *>(rgb),
-                sizeof(rgb));
-        }
-    }
-
-    if (!file)
-    {
-        throw std::runtime_error(
-            "Failed to write image: " +
-            path);
-    }
-}
 
 void meshPrimToHostPrim(
     std::vector<Primitive> mesh_prims,
@@ -278,27 +181,15 @@ void deviceImagesToDeviceTextures(
          i < texture_image_idx.size(); i++)
     {
         cudaResourceDesc resource{};
-
-        resource.resType =
-            cudaResourceTypeArray;
-        resource.res.array.array =
-            device_images.at(texture_image_idx[i]).get();
+        resource.resType = cudaResourceTypeArray;
+        resource.res.array.array = device_images.at(texture_image_idx[i]).get();
 
         cudaTextureDesc desc{};
-
         desc.normalizedCoords = 1;
-
-        desc.readMode =
-            cudaReadModeNormalizedFloat;
-
-        desc.addressMode[0] =
-            cudaAddressModeWrap;
-
-        desc.addressMode[1] =
-            cudaAddressModeWrap;
-
+        desc.readMode = cudaReadModeNormalizedFloat;
+        desc.addressMode[0] = cudaAddressModeWrap;
+        desc.addressMode[1] = cudaAddressModeWrap;
         desc.filterMode = cudaFilterModeLinear;
-
         desc.sRGB = srgb[i];
 
         // 下面填采样 先留空
@@ -316,163 +207,129 @@ void deviceImagesToDeviceTextures(
     }
 }
 
-void run()
+void devicePrimToBuildInput(
+    const DevicePrim &prim,
+    const unsigned int &triangle_flag,
+    CUdeviceptr &vertex_buffer,
+    OptixBuildInput &input)
 {
-    CUDA_CHECK(cudaFree(0));
-    OPTIX_CHECK(optixInit());
+    vertex_buffer = reinterpret_cast<CUdeviceptr>(prim.d_vertices_.data());
+    input = {};
+    input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
 
-    OptixDeviceContext context;
-    OptixDeviceContextOptions context_option = {};
-    OPTIX_CHECK(optixDeviceContextCreate(
-        0,
-        &context_option,
-        &context));
+    auto &triangles = input.triangleArray;
+    triangles.vertexBuffers = &vertex_buffer;
+    triangles.numVertices = static_cast<unsigned int>(
+        prim.d_vertices_.size() / sizeof(float3));
+    triangles.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    triangles.indexBuffer = reinterpret_cast<CUdeviceptr>(prim.d_indices_.data());
+    triangles.numIndexTriplets = static_cast<unsigned int>(
+        prim.d_indices_.size() / sizeof(uint3));
+    triangles.indexStrideInBytes = sizeof(uint3);
+    triangles.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+    triangles.flags = &triangle_flag;
+    triangles.numSbtRecords = 1;
+}
 
-    cuda::stream upload_stream{cuda::device_ref{0}};
-    cuda::device_memory_pool_ref upload_pool =
-        cuda::device_default_memory_pool(cuda::devices[0]);
-
-    std::optional<cuda::device_buffer<OptixInstance>>
-        d_instances;
-    std::optional<cuda::device_buffer<std::byte>>
-        d_ias_temp;
-    std::optional<cuda::device_buffer<std::byte>>
-        d_ias_output;
-    OptixTraversableHandle ias_handle = 0;
-
-    SceneData scene_data = io::readGLTF("suzanne.glb");
-
-    std::vector<HostPrim> host_prims;
-    meshPrimToHostPrim(scene_data.primitives, host_prims);
-
-    std::vector<std::vector<std::uint32_t>> host_mesh_primitive_idx = scene_data.mesh_primitive_idx;
-
-    std::vector<std::vector<std::byte>> h_pixels;
-    scenePixelToPixelPixel(scene_data.pixels, h_pixels);
-
-    if (scene_data.materials_base_color_factors.size() !=
-        scene_data.materials_base_color_texture_idx.size())
+void buildGAS(
+    OptixDeviceContext context,
+    const std::vector<DevicePrim> &device_prims,
+    const std::vector<std::uint32_t> &primitive_idx,
+    cuda::stream_ref upload_stream,
+    cuda::device_memory_pool_ref &upload_pool,
+    OptixTraversableHandle &gas_handle,
+    std::optional<cuda::device_buffer<std::byte>> &d_gas_output)
+{
+    if (primitive_idx.empty())
     {
-        throw std::runtime_error("Inconsistent material array sizes");
+        gas_handle = 0;
+        d_gas_output.reset();
+        return;
     }
-    std::vector<std::byte> h_base_color_factors =
-        createHostBuffer(scene_data.materials_base_color_factors);
-    std::vector<std::byte> h_base_color_texture_idx =
-        createHostBuffer(scene_data.materials_base_color_texture_idx);
+    if (primitive_idx.size() > std::numeric_limits<unsigned int>::max())
+        throw std::overflow_error("Too many GAS build inputs");
 
-    std::vector<DevicePrim> device_prims;
-    hostPrimToDevicePrim(host_prims, upload_stream, upload_pool, device_prims);
+    const unsigned int count = static_cast<unsigned int>(primitive_idx.size());
+    // Build inputs borrow addresses from vertex_buffers and triangle_flag.
+    std::vector<CUdeviceptr> vertex_buffers(count);
+    std::vector<OptixBuildInput> inputs(count);
+    const unsigned int triangle_flag = OPTIX_GEOMETRY_FLAG_NONE;
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        devicePrimToBuildInput(
+            device_prims.at(primitive_idx[i]),
+            triangle_flag,
+            vertex_buffers[i],
+            inputs[i]);
+    }
 
-    std::vector<CUDAArray> device_images;
-    hostPixelsToDeviceImage(
-        h_pixels,
-        scene_data.image_widths,
-        scene_data.image_heights,
-        upload_stream,
-        device_images);
+    OptixAccelBuildOptions options{};
+    options.buildFlags = OPTIX_BUILD_FLAG_NONE;
+    options.operation = OPTIX_BUILD_OPERATION_BUILD;
 
-    std::vector<CUDATextureObject> device_textures;
-    deviceImagesToDeviceTextures(
-        device_images,
-        scene_data.texture_image_idx,
-        scene_data.materials_base_color_texture_idx,
-        device_textures);
+    OptixAccelBufferSizes sizes{};
+    OPTIX_CHECK(optixAccelComputeMemoryUsage(
+        context, &options, inputs.data(), count, &sizes));
+
+    auto temp = cuda::make_buffer<std::byte>(
+        upload_stream, upload_pool, sizes.tempSizeInBytes, cuda::no_init);
+    auto output = cuda::make_buffer<std::byte>(
+        upload_stream, upload_pool, sizes.outputSizeInBytes, cuda::no_init);
+
+    OptixTraversableHandle handle = 0;
+    OPTIX_CHECK(optixAccelBuild(
+        context, upload_stream.get(), &options, inputs.data(), count,
+        reinterpret_cast<CUdeviceptr>(temp.data()), temp.size(),
+        reinterpret_cast<CUdeviceptr>(output.data()), output.size(),
+        &handle, nullptr, 0));
 
     CUDA_CHECK(cudaStreamSynchronize(upload_stream.get()));
-    // The mapping stays on the CPU and now indexes device_prims.
-    const std::vector<std::vector<std::uint32_t>> device_mesh_primitive_idx =
-        std::move(host_mesh_primitive_idx);
-    h_pixels.clear();
-    host_prims.clear();
+    d_gas_output.emplace(std::move(output));
+    gas_handle = handle;
+}
 
+void createSBTIndices(
+    const std::vector<std::vector<std::uint32_t>> &mesh_primitive_idx,
+    std::vector<unsigned int> &sbt_offsets,
+    std::vector<std::uint32_t> &sbt_primitive_idx)
+{
     // Hit records must follow each GAS's build input order, not storage order.
     static_assert(RAY_TYPE_NUM == 1);
-    std::vector<std::optional<GAS>> gases(device_mesh_primitive_idx.size());
-    std::vector<unsigned int> sbt_offsets(device_mesh_primitive_idx.size());
-    std::vector<std::uint32_t> sbt_primitive_idx;
-    sbt_primitive_idx.reserve(device_prims.size());
-    for (std::size_t i = 0; i < device_mesh_primitive_idx.size(); ++i)
+    sbt_offsets.resize(mesh_primitive_idx.size());
+    sbt_primitive_idx.clear();
+
+    for (std::size_t i = 0; i < mesh_primitive_idx.size(); ++i)
     {
-        const auto &indices = device_mesh_primitive_idx[i];
-        if (indices.empty())
-            continue;
+        const auto &indices = mesh_primitive_idx[i];
         if (indices.size() > std::numeric_limits<unsigned int>::max() - sbt_primitive_idx.size())
             throw std::overflow_error("Too many hit records");
-
-        const unsigned int count = static_cast<unsigned int>(indices.size());
-        // Each build input points into this fixed-size array of device addresses.
-        std::vector<CUdeviceptr> vertex_buffers(count);
-        std::vector<OptixBuildInput> inputs(count);
-        const unsigned int triangle_flag = OPTIX_GEOMETRY_FLAG_NONE;
-        for (unsigned int j = 0; j < count; ++j)
-        {
-            const DevicePrim &prim = device_prims.at(indices[j]);
-            vertex_buffers[j] = reinterpret_cast<CUdeviceptr>(prim.d_vertices_.data());
-            OptixBuildInput &prim_input = inputs[j];
-            prim_input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-            prim_input.triangleArray.vertexBuffers = &vertex_buffers[j];
-            // device_buffer::size() is measured in bytes.
-            prim_input.triangleArray.numVertices =
-                static_cast<unsigned int>(
-                    prim.d_vertices_.size() / sizeof(float3));
-            prim_input.triangleArray.vertexFormat =
-                OPTIX_VERTEX_FORMAT_FLOAT3;
-            prim_input.triangleArray.indexBuffer =
-                reinterpret_cast<CUdeviceptr>(prim.d_indices_.data());
-            prim_input.triangleArray.numIndexTriplets =
-                static_cast<unsigned int>(
-                    prim.d_indices_.size() /
-                    (sizeof(std::uint32_t) * 3));
-            prim_input.triangleArray.indexStrideInBytes =
-                sizeof(std::uint32_t) * 3;
-            prim_input.triangleArray.indexFormat =
-                OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
-            prim_input.triangleArray.flags = &triangle_flag;
-            prim_input.triangleArray.numSbtRecords = 1;
-        }
-
-        OptixAccelBuildOptions options{};
-        options.buildFlags = OPTIX_BUILD_FLAG_NONE;
-        options.operation = OPTIX_BUILD_OPERATION_BUILD;
-
-        OptixAccelBufferSizes sizes{};
-        OPTIX_CHECK(optixAccelComputeMemoryUsage(
-            context, &options, inputs.data(), count, &sizes));
-
-        auto temp = cuda::make_buffer<std::byte>(
-            upload_stream, upload_pool, sizes.tempSizeInBytes, cuda::no_init);
-        auto output = cuda::make_buffer<std::byte>(
-            upload_stream, upload_pool, sizes.outputSizeInBytes, cuda::no_init);
-
-        OptixTraversableHandle handle = 0;
-        OPTIX_CHECK(optixAccelBuild(
-            context, upload_stream.get(), &options, inputs.data(), count,
-            reinterpret_cast<CUdeviceptr>(temp.data()), temp.size(),
-            reinterpret_cast<CUdeviceptr>(output.data()), output.size(),
-            &handle, nullptr, 0));
-
-        CUDA_CHECK(cudaStreamSynchronize(upload_stream.get()));
-        gases[i].emplace(GAS{handle, std::move(output)});
 
         sbt_offsets[i] = static_cast<unsigned int>(sbt_primitive_idx.size());
         sbt_primitive_idx.insert(sbt_primitive_idx.end(), indices.begin(), indices.end());
     }
+}
 
-    std::vector<OptixInstance> optix_instances;
-    for (const SceneNode &node : scene_data.nodes)
+void createOptixInstances(
+    const std::vector<SceneNode> &nodes,
+    const std::vector<OptixTraversableHandle> &gas_handles,
+    const std::vector<unsigned int> &sbt_offsets,
+    std::vector<OptixInstance> &optix_instances)
+{
+    optix_instances.clear();
+    for (const SceneNode &node : nodes)
     {
         for (const std::uint32_t mesh_idx : node.mesh_idx)
         {
-            const auto &gas = gases.at(mesh_idx);
-            if (!gas)
+            const OptixTraversableHandle gas_handle = gas_handles.at(mesh_idx);
+            if (!gas_handle)
                 continue;
 
             OptixInstance optix_instance{};
             optix_instance.flags = OPTIX_INSTANCE_FLAG_NONE;
             optix_instance.instanceId = static_cast<unsigned int>(optix_instances.size());
-            optix_instance.sbtOffset = sbt_offsets[mesh_idx];
+            optix_instance.sbtOffset = sbt_offsets.at(mesh_idx);
             optix_instance.visibilityMask = 255;
-            optix_instance.traversableHandle = gas->handle;
+            optix_instance.traversableHandle = gas_handle;
 
             const Eigen::Matrix4f local_to_world =
                 node.local_to_world.matrix();
@@ -492,66 +349,325 @@ void run()
 
     if (optix_instances.empty())
         throw std::runtime_error("No non-empty mesh instances to render");
+}
 
-    d_instances.emplace(
-        cuda::make_buffer<OptixInstance>(
-            upload_stream,
-            upload_pool,
-            optix_instances.begin(),
-            optix_instances.end()));
+void buildIAS(
+    OptixDeviceContext context,
+    const std::vector<OptixInstance> &optix_instances,
+    cuda::stream_ref upload_stream,
+    cuda::device_memory_pool_ref &upload_pool,
+    OptixTraversableHandle &ias_handle,
+    std::optional<cuda::device_buffer<std::byte>> &d_ias_output)
+{
+    auto d_instances = cuda::make_buffer<OptixInstance>(
+        upload_stream, upload_pool, optix_instances.begin(), optix_instances.end());
 
-    OptixBuildInput ias_input = {};
-    ias_input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
-    ias_input.instanceArray.instances =
-        reinterpret_cast<CUdeviceptr>(
-            d_instances->data());
-    ias_input.instanceArray.numInstances =
-        static_cast<unsigned int>(
-            d_instances->size());
+    OptixBuildInput input{};
+    input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    input.instanceArray.instances =
+        reinterpret_cast<CUdeviceptr>(d_instances.data());
+    input.instanceArray.numInstances =
+        static_cast<unsigned int>(d_instances.size());
 
-    OptixAccelBuildOptions ias_option = {};
-    ias_option.buildFlags = OPTIX_BUILD_FLAG_NONE;
-    ias_option.operation = OPTIX_BUILD_OPERATION_BUILD;
+    OptixAccelBuildOptions options{};
+    options.buildFlags = OPTIX_BUILD_FLAG_NONE;
+    options.operation = OPTIX_BUILD_OPERATION_BUILD;
 
-    OptixAccelBufferSizes ias_buffer_size;
+    OptixAccelBufferSizes sizes{};
     OPTIX_CHECK(optixAccelComputeMemoryUsage(
-        context,
-        &ias_option,
-        &ias_input,
-        1,
-        &ias_buffer_size));
+        context, &options, &input, 1, &sizes));
 
-    d_ias_temp.emplace(
-        cuda::make_buffer<std::byte>(
-            upload_stream,
-            upload_pool,
-            ias_buffer_size.tempSizeInBytes,
-            cuda::no_init));
-    d_ias_output.emplace(
-        cuda::make_buffer<std::byte>(
-            upload_stream,
-            upload_pool,
-            ias_buffer_size.outputSizeInBytes,
-            cuda::no_init));
+    auto temp = cuda::make_buffer<std::byte>(
+        upload_stream, upload_pool, sizes.tempSizeInBytes, cuda::no_init);
+    auto output = cuda::make_buffer<std::byte>(
+        upload_stream, upload_pool, sizes.outputSizeInBytes, cuda::no_init);
 
+    OptixTraversableHandle handle = 0;
     OPTIX_CHECK(optixAccelBuild(
-        context,
-        upload_stream.get(),
-        &ias_option,
-        &ias_input,
-        1,
-        reinterpret_cast<CUdeviceptr>(
-            d_ias_temp->data()),
-        d_ias_temp->size(),
-        reinterpret_cast<CUdeviceptr>(
-            d_ias_output->data()),
-        d_ias_output->size(),
-        &ias_handle,
-        nullptr,
-        0));
+        context, upload_stream.get(), &options, &input, 1,
+        reinterpret_cast<CUdeviceptr>(temp.data()), temp.size(),
+        reinterpret_cast<CUdeviceptr>(output.data()), output.size(),
+        &handle, nullptr, 0));
 
     CUDA_CHECK(cudaStreamSynchronize(upload_stream.get()));
-    d_ias_temp.reset();
+    d_ias_output.emplace(std::move(output));
+    ias_handle = handle;
+}
+
+enum ModuleID : unsigned int
+{
+    MODULE_RAYGEN,
+    MODULE_MISS,
+    MODULE_HIT,
+    MODULE_COUNT
+};
+
+enum ProgramGroupID : unsigned int
+{
+    PG_RAYGEN,
+    PG_MISS_RADIANCE,
+    PG_HIT_RADIANCE,
+    PG_COUNT
+};
+
+void createModule(
+    OptixDeviceContext context,
+    const OptixModuleCompileOptions &mco,
+    const OptixPipelineCompileOptions &pco,
+    const std::string &file_path,
+    OptixModule &module)
+{
+    const std::vector<char> data = io::readData(file_path);
+    char log[8192]{};
+    std::size_t log_size = sizeof(log);
+
+    const OptixResult result = optixModuleCreate(
+        context, &mco, &pco, data.data(), data.size(),
+        log, &log_size, &module);
+
+    OPTIX_CHECK_LOG(result, log, log_size, "optixModuleCreate: " + file_path);
+}
+
+void createProgramGroupDescriptions(
+    const std::vector<OptixModule> &modules,
+    std::vector<OptixProgramGroupDesc> &descriptions)
+{
+    descriptions.assign(PG_COUNT, OptixProgramGroupDesc{});
+
+    OptixProgramGroupDesc *pgd = &descriptions[PG_RAYGEN];
+    pgd->kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    pgd->raygen.module = modules.at(MODULE_RAYGEN);
+    pgd->raygen.entryFunctionName = "__raygen__path__trace";
+
+    pgd = &descriptions[PG_MISS_RADIANCE];
+    pgd->kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    pgd->miss.module = modules.at(MODULE_MISS);
+    pgd->miss.entryFunctionName = "__miss__radiance";
+
+    pgd = &descriptions[PG_HIT_RADIANCE];
+    pgd->kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    pgd->hitgroup.moduleCH = modules.at(MODULE_HIT);
+    pgd->hitgroup.entryFunctionNameCH = "__closesthit__radiance";
+}
+
+void createProgramGroups(
+    OptixDeviceContext context,
+    const std::vector<OptixProgramGroupDesc> &descriptions,
+    std::vector<OptixProgramGroup> &groups)
+{
+    groups.resize(descriptions.size());
+    OptixProgramGroupOptions options{};
+    char log[8192]{};
+    std::size_t log_size = sizeof(log);
+
+    const OptixResult result = optixProgramGroupCreate(
+        context, descriptions.data(), static_cast<unsigned int>(descriptions.size()),
+        &options, log, &log_size, groups.data());
+
+    if (result != OPTIX_SUCCESS)
+    {
+        std::string stage = "optixProgramGroupCreate";
+        for (const OptixProgramGroupDesc &desc : descriptions)
+        {
+            const char *entry = nullptr;
+            switch (desc.kind)
+            {
+            case OPTIX_PROGRAM_GROUP_KIND_RAYGEN:
+                entry = desc.raygen.entryFunctionName;
+                break;
+            case OPTIX_PROGRAM_GROUP_KIND_MISS:
+                entry = desc.miss.entryFunctionName;
+                break;
+            case OPTIX_PROGRAM_GROUP_KIND_HITGROUP:
+                entry = desc.hitgroup.entryFunctionNameCH;
+                break;
+            default:
+                break;
+            }
+            if (entry)
+                stage += std::string("\n  ") + entry;
+        }
+        OPTIX_CHECK_LOG(result, log, log_size, stage);
+    }
+}
+
+void createPipeline(
+    OptixDeviceContext context,
+    const OptixPipelineCompileOptions &pco,
+    const OptixPipelineLinkOptions &plo,
+    const std::vector<OptixProgramGroup> &groups,
+    OptixPipeline &pipeline)
+{
+    char log[8192]{};
+    std::size_t log_size = sizeof(log);
+
+    const OptixResult result = optixPipelineCreate(
+        context, &pco, &plo, groups.data(), static_cast<unsigned int>(groups.size()),
+        log, &log_size, &pipeline);
+
+    OPTIX_CHECK_LOG(result, log, log_size, "optixPipelineCreate");
+}
+
+void createGeometryData(
+    const std::vector<DevicePrim> &device_prims,
+    std::vector<GeometryData> &geometries)
+{
+    geometries.clear();
+    geometries.reserve(device_prims.size());
+    for (const DevicePrim &prim : device_prims)
+    {
+        GeometryData geometry{};
+        geometry.positions =
+            reinterpret_cast<const float3 *>(prim.d_vertices_.data());
+        geometry.indices =
+            reinterpret_cast<const uint3 *>(prim.d_indices_.data());
+        if (prim.d_texcoords_.size() != 0)
+            geometry.texcoords =
+                reinterpret_cast<const float2 *>(prim.d_texcoords_.data());
+
+        geometries.push_back(geometry);
+    }
+}
+
+void createMaterialData(
+    const std::vector<Eigen::Vector4f> &base_color_factors,
+    const std::vector<std::int32_t> &base_color_texture_idx,
+    const std::vector<CUDATextureObject> &device_textures,
+    std::vector<MaterialData> &materials)
+{
+    if (base_color_factors.size() != base_color_texture_idx.size())
+        throw std::runtime_error("Inconsistent material array sizes");
+
+    materials.clear();
+    materials.reserve(base_color_factors.size());
+    for (std::size_t i = 0; i < base_color_factors.size(); ++i)
+    {
+        MaterialData material{};
+        const Eigen::Vector4f &color = base_color_factors[i];
+        material.base_color_factor =
+            make_float4(color.x(), color.y(), color.z(), color.w());
+
+        const std::int32_t texture_idx = base_color_texture_idx[i];
+        if (texture_idx >= 0)
+            material.base_color_texture = device_textures.at(texture_idx).get();
+
+        materials.push_back(material);
+    }
+}
+
+void bindSBT(
+    const cuda::device_buffer<EmptyRecord> &d_rg,
+    const cuda::device_buffer<EmptyRecord> &d_ms,
+    const cuda::device_buffer<HitRecord> &d_hits,
+    OptixShaderBindingTable &sbt)
+{
+    sbt = {};
+    sbt.raygenRecord = reinterpret_cast<CUdeviceptr>(d_rg.data());
+    sbt.missRecordBase = reinterpret_cast<CUdeviceptr>(d_ms.data());
+    sbt.missRecordCount = static_cast<unsigned int>(d_ms.size());
+    sbt.missRecordStrideInBytes = sizeof(EmptyRecord);
+    sbt.hitgroupRecordBase = reinterpret_cast<CUdeviceptr>(d_hits.data());
+    sbt.hitgroupRecordCount = static_cast<unsigned int>(d_hits.size());
+    sbt.hitgroupRecordStrideInBytes = sizeof(HitRecord);
+}
+
+void run()
+{
+    CUDA_CHECK(cudaFree(0));
+    OPTIX_CHECK(optixInit());
+
+    OptixDeviceContext context;
+    OptixDeviceContextOptions context_option = {};
+    context_option.logCallbackFunction = optixLogCallback;
+#ifdef _DEBUG
+    context_option.logCallbackLevel = 4;
+    context_option.validationMode = OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL;
+#else
+    context_option.logCallbackLevel = 2;
+#endif
+    OPTIX_CHECK(optixDeviceContextCreate(
+        0,
+        &context_option,
+        &context));
+
+    // On failure the context also destroys any partially created OptiX objects.
+    std::unique_ptr<std::remove_pointer_t<OptixDeviceContext>, decltype(&optixDeviceContextDestroy)>
+        context_guard(context, &optixDeviceContextDestroy);
+
+    cuda::stream upload_stream{cuda::device_ref{0}};
+    cuda::device_memory_pool_ref upload_pool =
+        cuda::device_default_memory_pool(cuda::devices[0]);
+
+    SceneData scene_data = io::readGLTF("suzanne.glb");
+
+    // Host resources
+    decltype(HostResource::h_prims) h_prims;
+    decltype(HostResource::h_mesh_primitive_idx) h_mesh_primitive_idx = scene_data.mesh_primitive_idx;
+    decltype(HostResource::h_pixels) h_pixels;
+    decltype(HostResource::h_frame_buffer) h_frame_buffer;
+
+    // Device resources
+    decltype(DeviceResource::d_prims) d_prims;
+    decltype(DeviceResource::d_mesh_primitive_idx) d_mesh_primitive_idx;
+    decltype(DeviceResource::d_images) d_images;
+    decltype(DeviceResource::d_textures) d_textures;
+    decltype(DeviceResource::d_frame_buffer) d_frame_buffer(upload_stream, upload_pool);
+
+    meshPrimToHostPrim(scene_data.primitives, h_prims);
+    scenePixelToPixelPixel(scene_data.pixels, h_pixels);
+    hostPrimToDevicePrim(h_prims, upload_stream, upload_pool, d_prims);
+
+    hostPixelsToDeviceImage(
+        h_pixels,
+        scene_data.image_widths,
+        scene_data.image_heights,
+        upload_stream,
+        d_images);
+
+    deviceImagesToDeviceTextures(
+        d_images,
+        scene_data.texture_image_idx,
+        scene_data.materials_base_color_texture_idx,
+        d_textures);
+
+    CUDA_CHECK(cudaStreamSynchronize(upload_stream.get()));
+    // The mapping stays on the CPU and now indexes d_prims.
+    d_mesh_primitive_idx = std::move(h_mesh_primitive_idx);
+    h_pixels.clear();
+    h_prims.clear();
+
+    std::vector<OptixTraversableHandle> gas_handles(d_mesh_primitive_idx.size(), 0);
+    std::vector<std::optional<cuda::device_buffer<std::byte>>> d_gas_outputs(
+        d_mesh_primitive_idx.size());
+    for (std::size_t i = 0; i < d_mesh_primitive_idx.size(); ++i)
+    {
+        buildGAS(
+            context,
+            d_prims,
+            d_mesh_primitive_idx[i],
+            upload_stream,
+            upload_pool,
+            gas_handles[i],
+            d_gas_outputs[i]);
+    }
+
+    std::vector<unsigned int> sbt_offsets;
+    std::vector<std::uint32_t> sbt_primitive_idx;
+    sbt_primitive_idx.reserve(d_prims.size());
+    createSBTIndices(d_mesh_primitive_idx, sbt_offsets, sbt_primitive_idx);
+
+    std::vector<OptixInstance> optix_instances;
+    createOptixInstances(scene_data.nodes, gas_handles, sbt_offsets, optix_instances);
+
+    OptixTraversableHandle ias_handle = 0;
+    std::optional<cuda::device_buffer<std::byte>> d_ias_output;
+    buildIAS(
+        context,
+        optix_instances,
+        upload_stream,
+        upload_pool,
+        ias_handle,
+        d_ias_output);
 
     OptixModuleCompileOptions mco{};
 
@@ -572,152 +688,55 @@ void run()
         sizeof(LaunchParameters);
 
     const std::string shader_dir = OPTIX_SHADER_DIR;
+    std::vector<std::string> module_paths(MODULE_COUNT);
+    module_paths[MODULE_RAYGEN] = shader_dir + "/raygen.optixir";
+    module_paths[MODULE_MISS] = shader_dir + "/miss.optixir";
+    module_paths[MODULE_HIT] = shader_dir + "/hit.optixir";
 
-    OptixModule hit_module = nullptr;
+    std::vector<OptixModule> modules(MODULE_COUNT);
+    for (std::size_t i = 0; i < modules.size(); ++i)
+    {
+        createModule(context, mco, pco, module_paths[i], modules[i]);
+    }
 
-    std::vector<char> hit_data =
-        readData(shader_dir + "/hit.optixir");
+    std::vector<OptixProgramGroupDesc> descriptions;
+    createProgramGroupDescriptions(modules, descriptions);
 
-    OPTIX_CHECK(optixModuleCreate(
-        context,
-        &mco,
-        &pco,
-        hit_data.data(),
-        hit_data.size(),
-        nullptr,
-        nullptr,
-        &hit_module));
-    OptixModule raygen_module = nullptr;
-    std::vector<char> raygen_data =
-        readData(shader_dir + "/raygen.optixir");
-
-    OPTIX_CHECK(optixModuleCreate(
-        context,
-        &mco,
-        &pco,
-        raygen_data.data(),
-        raygen_data.size(),
-        nullptr,
-        nullptr,
-        &raygen_module));
-    OptixModule miss_module = nullptr;
-    std::vector<char> miss_data =
-        readData(shader_dir + "/miss.optixir");
-
-    OPTIX_CHECK(optixModuleCreate(
-        context,
-        &mco,
-        &pco,
-        miss_data.data(),
-        miss_data.size(),
-        nullptr,
-        nullptr,
-        &miss_module));
-
-    OptixProgramGroupDesc raygen_desc{};
-    raygen_desc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    raygen_desc.raygen.module = raygen_module;
-    raygen_desc.raygen.entryFunctionName =
-        "__raygen__path__trace";
-
-    OptixProgramGroupDesc miss_desc{};
-    miss_desc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    miss_desc.miss.module = miss_module;
-    miss_desc.miss.entryFunctionName =
-        "__miss__radiance";
-
-    OptixProgramGroupDesc hit_desc{};
-    hit_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hit_desc.hitgroup.moduleCH = hit_module;
-    hit_desc.hitgroup.entryFunctionNameCH =
-        "__closesthit__radiance";
-
-    const int PG_COUNT = 3;
-    OptixProgramGroup program_groups[PG_COUNT] = {};
-    const OptixProgramGroupDesc descriptions[PG_COUNT] = {
-        raygen_desc, miss_desc, hit_desc};
-    OptixProgramGroupOptions pgo{};
-    OPTIX_CHECK(optixProgramGroupCreate(
-        context, descriptions, PG_COUNT, &pgo,
-        nullptr, nullptr, program_groups));
+    std::vector<OptixProgramGroup> program_groups;
+    createProgramGroups(context, descriptions, program_groups);
 
     OptixPipelineLinkOptions plo{};
-
     plo.maxTraceDepth = 1;
     plo.maxTraversableGraphDepth = 2;
 
     OptixPipeline pipeline = nullptr;
-    char pipeline_log[8192]{};
-    size_t pipeline_log_size =
-        sizeof(pipeline_log);
-
-    OptixResult pipeline_result =
-        optixPipelineCreate(
-            context,
-            &pco,
-            &plo,
-            program_groups,
-            PG_COUNT,
-            pipeline_log,
-            &pipeline_log_size,
-            &pipeline);
-    pipeline_log[sizeof(pipeline_log) - 1] = '\0';
-
-    if (pipeline_log[0] != '\0')
-    {
-        std::cerr << pipeline_log << '\n';
-    }
-
-    OPTIX_CHECK(pipeline_result);
+    createPipeline(context, pco, plo, program_groups, pipeline);
 
     EmptyRecord rg{}, ms{};
-    OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[0], &rg));
-    OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[1], &ms));
+    OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[PG_RAYGEN], &rg));
+    OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[PG_MISS_RADIANCE], &ms));
+
+    std::vector<GeometryData> geometries;
+    createGeometryData(d_prims, geometries);
+
+    std::vector<MaterialData> materials;
+    createMaterialData(
+        scene_data.materials_base_color_factors,
+        scene_data.materials_base_color_texture_idx,
+        d_textures,
+        materials);
 
     std::vector<HitRecord> hits;
     hits.reserve(sbt_primitive_idx.size());
     for (const std::uint32_t primitive_idx : sbt_primitive_idx)
     {
-        const DevicePrim &prim = device_prims.at(primitive_idx);
+        const DevicePrim &prim = d_prims.at(primitive_idx);
         HitRecord rec{};
 
-        auto &geo = rec.data.geometry_data;
-        OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[2], &rec));
-        geo.positions =
-            reinterpret_cast<const float3 *>(prim.d_vertices_.data());
-        geo.indices =
-            reinterpret_cast<const uint3 *>(prim.d_indices_.data());
-        geo.texcoords =
-            prim.d_texcoords_.size() != 0
-                ? reinterpret_cast<const float2 *>(prim.d_texcoords_.data())
-                : nullptr;
-
-        auto &mat = rec.data.material_data;
-        const int m = prim.material_idx;
-
-        if (m >= 0)
-        {
-            if (static_cast<std::size_t>(m) >= scene_data.materials_base_color_factors.size())
-                throw std::out_of_range("Invalid primitive material index");
-            static_assert(
-                sizeof(Eigen::Vector4f) == sizeof(float4));
-            std::memcpy(
-                &mat.base_color_factor,
-                h_base_color_factors.data() + m * sizeof(float4),
-                sizeof(float4));
-
-            std::int32_t t;
-            std::memcpy(
-                &t,
-                h_base_color_texture_idx.data() + m * sizeof(t),
-                sizeof(t));
-
-            if (t >= 0)
-            {
-                mat.base_color_texture =
-                    device_textures.at(t).get();
-            }
-        }
+        OPTIX_CHECK(optixSbtRecordPackHeader(program_groups[PG_HIT_RADIANCE], &rec));
+        rec.data.geometry_data = geometries.at(primitive_idx);
+        if (prim.material_idx >= 0)
+            rec.data.material_data = materials.at(prim.material_idx);
 
         hits.push_back(rec);
     }
@@ -730,13 +749,7 @@ void run()
         upload_stream, upload_pool, hits.begin(), hits.end());
 
     OptixShaderBindingTable sbt{};
-    sbt.raygenRecord = reinterpret_cast<CUdeviceptr>(d_rg.data());
-    sbt.missRecordBase = reinterpret_cast<CUdeviceptr>(d_ms.data());
-    sbt.missRecordCount = 1;
-    sbt.missRecordStrideInBytes = sizeof(EmptyRecord);
-    sbt.hitgroupRecordBase = reinterpret_cast<CUdeviceptr>(d_hits.data());
-    sbt.hitgroupRecordCount = static_cast<unsigned int>(hits.size());
-    sbt.hitgroupRecordStrideInBytes = sizeof(HitRecord);
+    bindSBT(d_rg, d_ms, d_hits, sbt);
 
     const unsigned int width = 800;
     const unsigned int height = 600;
@@ -744,7 +757,7 @@ void run()
     const std::size_t pixel_count =
         static_cast<std::size_t>(width) * height;
 
-    auto d_frame_buffer =
+    d_frame_buffer =
         cuda::make_buffer<float4>(
             upload_stream,
             upload_pool,
@@ -756,11 +769,8 @@ void run()
     params.handle = ias_handle;
     params.resolution = make_uint2(width, height);
     params.buffer = d_frame_buffer.data();
-
-    params.cameraP = make_float3(
-        0.0f, 0.0f, 5.0f);
-    params.cameraW = make_float3(
-        0.0f, 0.0f, -1.0f);
+    params.cameraP = make_float3(0.0f, 0.0f, 5.0f);
+    params.cameraW = make_float3(0.0f, 0.0f, -1.0f);
 
     const float fov_y = 45.0f;
     const float aspect =
@@ -788,7 +798,7 @@ void run()
         height,
         1));
 
-    std::vector<float4> h_frame_buffer(pixel_count);
+    h_frame_buffer.resize(pixel_count);
 
     CUDA_CHECK(cudaMemcpyAsync(
         h_frame_buffer.data(),
@@ -799,7 +809,7 @@ void run()
 
     CUDA_CHECK(cudaStreamSynchronize(upload_stream.get()));
 
-    savePPM("render.ppm", h_frame_buffer, width, height);
+    io::savePPM("render.ppm", h_frame_buffer, width, height);
 
     OPTIX_CHECK(optixPipelineDestroy(pipeline));
 
@@ -807,10 +817,11 @@ void run()
     {
         OPTIX_CHECK(optixProgramGroupDestroy(pg));
     }
-    OPTIX_CHECK(optixModuleDestroy(hit_module));
-    OPTIX_CHECK(optixModuleDestroy(miss_module));
-    OPTIX_CHECK(optixModuleDestroy(raygen_module));
-    OPTIX_CHECK(optixDeviceContextDestroy(context));
+    for (OptixModule module : modules)
+    {
+        OPTIX_CHECK(optixModuleDestroy(module));
+    }
+    OPTIX_CHECK(optixDeviceContextDestroy(context_guard.release()));
 }
 
 #endif

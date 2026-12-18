@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
+#include <vector_types.h>
 
 struct HostPrim
 {
@@ -13,6 +14,14 @@ struct HostPrim
     std::vector<std::byte> h_texcoords;
 
     std::int32_t material_idx = -1;
+};
+
+struct HostResource
+{
+    std::vector<HostPrim> h_prims;
+    std::vector<std::vector<std::uint32_t>> h_mesh_primitive_idx;
+    std::vector<std::vector<std::byte>> h_pixels;
+    std::vector<float4> h_frame_buffer;
 };
 
 template <typename T>
