@@ -13,6 +13,7 @@
 #include <optix.h>
 
 #include "devicetexture.cuh"
+#include "host.cuh"
 
 struct DevicePrim
 {
@@ -23,6 +24,7 @@ struct DevicePrim
     std::int32_t material_idx = -1;
 };
 
+// 仅仅作标记作用
 struct DeviceResource
 {
     std::vector<DevicePrim> d_prims;
@@ -40,6 +42,33 @@ cuda::device_buffer<std::byte> hostBufferToDeviceBuffer(
 {
     return cuda::make_buffer<std::byte>(
         stream, pool, h_buffer.begin(), h_buffer.end());
+}
+
+inline void hostPrimToDevicePrim(
+    const std::vector<HostPrim> &host_prims,
+    cuda::stream_ref upload_stream,
+    cuda::device_memory_pool_ref &upload_pool,
+    std::vector<DevicePrim> &device_prims)
+{
+    device_prims.clear();
+    device_prims.reserve(host_prims.size());
+    for (const HostPrim &host_prim : host_prims)
+    {
+        device_prims.push_back(DevicePrim{
+            hostBufferToDeviceBuffer(
+                host_prim.h_vertices,
+                upload_stream,
+                upload_pool),
+            hostBufferToDeviceBuffer(
+                host_prim.h_indices,
+                upload_stream,
+                upload_pool),
+            hostBufferToDeviceBuffer(
+                host_prim.h_texcoords,
+                upload_stream,
+                upload_pool),
+            host_prim.material_idx});
+    }
 }
 
 #endif

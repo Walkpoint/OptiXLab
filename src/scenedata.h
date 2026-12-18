@@ -38,6 +38,7 @@ struct SceneData
     std::vector<std::uint32_t> image_widths;
     std::vector<std::uint32_t> image_heights;
 
+    // 还没正式使用 留在这里占位
     std::vector<std::uint32_t> sample_wrap_s;
     std::vector<std::uint32_t> sample_wrap_t;
     std::vector<std::uint32_t> sample_min_filter;

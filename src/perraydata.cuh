@@ -9,12 +9,14 @@ struct __align__(16) PerRayData
     float3 color;
     float3 position;
     float3 normal;
-
+    float3 direction;
     float t;
 
     int primitive_id;
     int instance_id;
     int hit;
+
+    unsigned int seed;
 };
 
 union Payload

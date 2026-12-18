@@ -18,6 +18,10 @@ struct __align__(16) LaunchParameters
     uint2 resolution;
 
     float4 *buffer;
+
+    unsigned int samples_per_launch;
+    unsigned int sample_base;
+    unsigned int max_depth;
 };
 
 enum RayType : unsigned int

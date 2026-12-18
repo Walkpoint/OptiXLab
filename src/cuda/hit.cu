@@ -92,6 +92,10 @@ extern "C" __global__ void __closesthit__radiance()
     prd->position = position;
     prd->normal = world_normal;
 
+    prd->direction = reflect3(
+        optixGetWorldRayDirection(),
+        world_normal);
+
     prd->primitive_id = static_cast<int>(primitive_idx);
 
     prd->instance_id = static_cast<int>(optixGetInstanceId());

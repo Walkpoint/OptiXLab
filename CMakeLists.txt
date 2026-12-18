@@ -70,6 +70,7 @@ add_executable(OptiXLab
     src/application.cuh
 
     src/cudacheck.cuh
+    src/random.cuh
 
     src/io/file.h
     src/io/gltfloader.h

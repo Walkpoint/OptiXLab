@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include "perraydata.cuh"
+#include "vectormath.cuh"
 
 extern "C" __global__ void __miss__radiance()
 {
@@ -11,10 +12,12 @@ extern "C" __global__ void __miss__radiance()
 
     prd->hit = 0;
 
-    prd->color = make_float3(
-        0.1f,
-        0.15f,
-        0.2f);
+    const float3 direction = normalize3(optixGetWorldRayDirection());
+    const float t = 0.5f * (direction.y + 1.0f);
+    prd->color = lerp3(
+        make_float3(1.0f, 1.0f, 1.0f),
+        make_float3(0.5f, 0.7f, 1.0f),
+        t);
 
     prd->primitive_id = -1;
     prd->instance_id = -1;
