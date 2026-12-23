@@ -383,7 +383,7 @@ void run() {
   cuda::device_memory_pool_ref upload_pool =
       cuda::device_default_memory_pool(cuda::devices[0]);
 
-  SceneData scene_data = io::readGLTF("suzanne.glb");
+  SceneData scene_data = io::readGLTF(OPTIX_DEFAULT_MODEL);
 
   // Host resources
   decltype(HostResource::h_prims) h_prims;

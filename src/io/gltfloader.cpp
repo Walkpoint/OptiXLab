@@ -22,7 +22,7 @@ fastgltf::Asset FastgltfLoaded(const std::filesystem::path& file_path) {
   fastgltf::Expected<fastgltf::GltfDataBuffer> data =
       fastgltf::GltfDataBuffer::FromPath(file_path);
   if (data.error() != fastgltf::Error::None) {
-    throw std::runtime_error("FastgltfLoaded: unable to read" +
+    throw std::runtime_error("Unable to read glTF file " +
                              file_path.string());
   }
 
@@ -37,7 +37,7 @@ fastgltf::Asset FastgltfLoaded(const std::filesystem::path& file_path) {
                           fastgltf::Options::GenerateMeshIndices);
 
   if (asset_expected.error() != fastgltf::Error::None) {
-    throw std::runtime_error("FastgltfLoaded: unable to read" +
+    throw std::runtime_error("Unable to read glTF file " +
                              file_path.string());
   }
 
@@ -49,7 +49,7 @@ fastgltf::Asset FastgltfLoaded(const std::filesystem::path& file_path) {
   return asset;
 }
 
-Eigen::Affine3f fastgltfMatrixToEigen(const fastgltf::math::nmat4x4& matrix) {
+Eigen::Affine3f fastgltfMatrixToEigen(const fastgltf::math::fmat4x4& matrix) {
   Eigen::Affine3f result = Eigen::Affine3f::Identity();
 
   for (int row = 0; row < 4; ++row) {
@@ -71,7 +71,7 @@ std::uint32_t processFastgltfNode(const fastgltf::Asset& asset,
   const fastgltf::Node& asset_node = asset.nodes[asset_node_idx];
 
   node.local_to_parent =
-      fastgltfMatrixToEigen(fastgltf::getLocalTransformMatrix(asset_node));
+      fastgltfMatrixToEigen(fastgltf::getTransformMatrix(asset_node));
   node.local_to_world = parent_to_world * node.local_to_parent;
 
   if (asset_node.meshIndex) {
@@ -203,7 +203,8 @@ std::uint32_t setNodesToSceneData(const fastgltf::Asset& asset,
   std::vector<std::size_t> root_indices;
   if (!asset.scenes.empty()) {
     const std::size_t scene_idx = asset.defaultScene.value_or(0);
-    root_indices = asset.scenes[scene_idx].nodeIndices;
+    const auto& indices = asset.scenes[scene_idx].nodeIndices;
+    root_indices.assign(indices.begin(), indices.end());
   } else {
     std::vector<bool> has_parent(asset.nodes.size(), false);
 
